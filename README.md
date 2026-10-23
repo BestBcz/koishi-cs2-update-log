@@ -12,6 +12,7 @@
 - 使用RSS拉取 `CS2` 的更新公告。
 - 默认每 30 秒轮询一次。
 - 首次启动默认只记录历史 `gid`，不推送历史内容。
+- 发送前持久化每条新闻、每个目标的尝试记录；同一目标不会因发送报错而在下一次轮询或重启后自动重发。
 - 自动分类：
   - 标题包含 `Counter-Strike 2 Update` / `Release Notes`
   - 或正文包含 `[MAPS]`、`[GAMEPLAY]`、`[MISC]`、`[AUDIO]`、`[ITEMS]`、`[WORKSHOP]`、`[PREMIER]` 等更新分区
@@ -26,6 +27,8 @@
 - `targets` 必须配置目标 QQ 群，其中 `channelId` 一般填写群号。
 - `picture` 开启后需要安装并启用 Puppeteer 服务插件
 - `trans` 开启后需要填写 `translateApiKey`；默认接口是 OpenAI Chat Completions 格式，可按你的服务商修改 `translateApiEndpoint` 和 `translateModel`。AI 翻译请求超时时间为 90 秒。
+- `stateFile` 所在目录必须可写；发送记录无法保存时会取消本次推送，恢复可写后再尝试。旧版只含 `gids` 的 state 文件可直接沿用，请勿为升级删除该文件。
+- OneBot 等适配器可能在消息实际送达后仍返回错误（例如 `code=1200`），因此一旦调用发送接口，无论报错或未返回消息 ID，都不会自动重试该新闻。若确认漏发，可在目标群使用 `cs2log.test` 手动推送最近 2 条新闻。机器人离线、尚未调用发送接口时仍会等待上线再推送。
 
 ## 命令
 

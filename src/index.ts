@@ -66,6 +66,7 @@ interface ClassifiedNews {
 interface StateFile {
   initialized?: boolean
   gids?: string[]
+  attemptedTargets?: Record<string, string[]>
   updatedAt?: string
 }
 
@@ -173,6 +174,7 @@ export function apply(ctx: Context, config: Config) {
   const logger = ctx.logger(loggerName)
   const statePath = resolveStatePath(ctx, config.stateFile)
   const knownGids = new Set<string>()
+  const attemptedTargets = new Map<string, Set<string>>()
   const cache: RuntimeCache = {
     rssFetchedAt: 0,
     rssItems: [],
@@ -204,6 +206,11 @@ export function apply(ctx: Context, config: Config) {
       for (const gid of parsed.gids || []) {
         if (gid) knownGids.add(String(gid))
       }
+      for (const [gid, targets] of Object.entries(parsed.attemptedTargets || {})) {
+        if (Array.isArray(targets)) {
+          attemptedTargets.set(gid, new Set(targets.filter((target) => typeof target === 'string')))
+        }
+      }
       stateInitialized = !!parsed.initialized
     } catch (error) {
       if (isNodeError(error) && error.code === 'ENOENT') return
@@ -223,17 +230,31 @@ export function apply(ctx: Context, config: Config) {
       ].slice(0, STATE_LIMIT)
 
       await fs.mkdir(path.dirname(statePath), { recursive: true })
-      await fs.writeFile(statePath, `${JSON.stringify({
+      const pendingAttempts = Object.fromEntries(
+        Array.from(attemptedTargets)
+          .filter(([gid]) => !knownGids.has(gid))
+          .map(([gid, targets]) => [gid, Array.from(targets)]),
+      )
+      // Replace the file atomically so an interrupted write cannot erase deduplication state.
+      const tempPath = `${statePath}.tmp`
+      await fs.writeFile(tempPath, `${JSON.stringify({
         initialized: true,
         gids,
+        attemptedTargets: pendingAttempts,
         updatedAt: new Date().toISOString(),
       }, null, 2)}\n`, 'utf8')
+      await fs.rename(tempPath, statePath)
 
       knownGids.clear()
       for (const gid of gids) knownGids.add(gid)
+      for (const gid of attemptedTargets.keys()) {
+        if (knownGids.has(gid)) attemptedTargets.delete(gid)
+      }
       stateInitialized = true
+      return true
     } catch (error) {
       logger.error('写入 state 文件失败：%s', formatError(error))
+      return false
     }
   }
 
@@ -338,11 +359,12 @@ export function apply(ctx: Context, config: Config) {
       const items = await fetchNews()
       if (!items.length) return 0
 
-      const firstRun = !stateInitialized && knownGids.size === 0
+      const firstRun = !stateInitialized && knownGids.size === 0 && attemptedTargets.size === 0
       if (firstRun && !config.pushOnFirstRun) {
         for (const item of items) knownGids.add(item.gid)
-        await saveState(items)
-        logger.info('首次启动已记录 %d 条历史新闻，不推送。', items.length)
+        if (await saveState(items)) {
+          logger.info('首次启动已记录 %d 条历史新闻，不推送。', items.length)
+        }
         return 0
       }
 
@@ -352,14 +374,12 @@ export function apply(ctx: Context, config: Config) {
 
       let pushed = 0
       for (const item of freshItems) {
+        if (knownGids.has(item.gid)) continue
         const classified = classifyNews(item)
-        const delivered = await pushNews(classified)
-        if (!delivered) {
-          logger.warn('新闻未成功送达，保留 gid 等待重试：gid=%s title=%s', item.gid, item.title)
-          continue
-        }
+        const { processed, delivered } = await pushNews(classified, items)
+        if (!processed) continue
         knownGids.add(item.gid)
-        pushed += 1
+        if (delivered) pushed += 1
       }
 
       await saveState(items)
@@ -384,10 +404,10 @@ export function apply(ctx: Context, config: Config) {
       : buildTextMessage(news, displayTitle, displayMarkdown, link)
   }
 
-  async function pushNews(news: ClassifiedNews): Promise<boolean> {
+  async function pushNews(news: ClassifiedNews, recentItems: SteamNewsItem[]) {
     if (!config.targets.length) {
       logger.warn('未配置推送目标，已跳过：%s', news.item.title)
-      return false
+      return { processed: false, delivered: false }
     }
 
     const deliveries = config.targets.map((target) => ({
@@ -399,21 +419,44 @@ export function apply(ctx: Context, config: Config) {
       for (const { target } of unavailable) {
         logger.warn('找不到在线推送机器人 platform=%s selfId=%s', target.platform, target.selfId || '*')
       }
-      return false
+      return { processed: false, delivered: false }
     }
 
+    // Use the resolved bot identity so duplicate configurations only send once.
+    const uniqueDeliveries = new Map(deliveries.map(({ target, bot }) => [
+      JSON.stringify([bot!.platform, bot!.selfId, target.channelId]),
+      { target, bot: bot! },
+    ]))
+    const attempted = attemptedTargets.get(news.item.gid) || new Set<string>()
+    const pending = Array.from(uniqueDeliveries).filter(([key]) => !attempted.has(key))
+    if (!pending.length) return { processed: true, delivered: false }
+
     const content = await buildNewsContent(news)
-    const results = await Promise.all(deliveries.map(async ({ target, bot }) => {
+    // OneBot may deliver a message and still reject (e.g. code=1200). Persist the
+    // attempt BEFORE calling the adapter: neither a rejection nor a restart is
+    // proof that it is safe to send the same news to the same target again.
+    for (const [key] of pending) attempted.add(key)
+    attemptedTargets.set(news.item.gid, attempted)
+    if (!await saveState(recentItems)) {
+      for (const [key] of pending) attempted.delete(key)
+      if (!attempted.size) attemptedTargets.delete(news.item.gid)
+      throw new Error(`无法保存发送记录，已取消推送以避免重复发送：gid=${news.item.gid}`)
+    }
+
+    const results = await Promise.all(pending.map(async ([, { target, bot }]) => {
       try {
-        if (!bot) return false
-        await bot.sendMessage(target.channelId, content)
+        const messageIds = await bot.sendMessage(target.channelId, content)
+        if (!messageIds?.length) {
+          logger.warn('推送到 channelId=%s 未返回消息 ID，发送结果未确认；已记录 gid=%s，不自动重试。', target.channelId, news.item.gid)
+          return false
+        }
         return true
       } catch (error) {
-        logger.error('推送到 channelId=%s 失败：%s', target.channelId, formatError(error))
+        logger.error('推送到 channelId=%s 时发生错误，消息可能已送达；已记录 gid=%s，不自动重试以避免刷屏：%s', target.channelId, news.item.gid, formatError(error))
         return false
       }
     }))
-    return results.every(Boolean)
+    return { processed: true, delivered: results.every(Boolean) }
   }
 
   function ensureStateLoaded() {

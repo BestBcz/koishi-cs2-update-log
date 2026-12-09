@@ -120,6 +120,18 @@ test('image-free updates keep section headings, paragraphs and list content', ()
   assert.match(textContent(articleToMessage(body)), /First change[\s\S]*Second change[\s\S]*Another paragraph\n\nFinal paragraph/)
 })
 
+test('Steam RSS paragraph-wrapped list items keep their text on the bullet line', () => {
+  const source = '<p class="bb_paragraph">\\[ MAPS ]</p><p>Cobblestone</p>'
+    + '<ul class="bb_ul"><li><p class="bb_paragraph">第一项修复</p></li>'
+    + '<li>\n<p>\n  第二项修复 <b>已完成</b>\n</p>\n</li></ul><p>[MISC]</p>'
+  const escaped = source.replace(/[<>"]/g, (char) => ({ '<': '&lt;', '>': '&gt;', '"': '&quot;' })[char])
+  const article = prepareArticle(escaped, articleUrl)
+  const body = restoreArticleImages(article.markdown, article)
+
+  assert.match(renderArticleMarkdown(body), /<p>Cobblestone<\/p>\n<ul>\n<li>第一项修复<\/li>\n<li>第二项修复 <strong>已完成<\/strong><\/li>\n<\/ul>\n<h2>\[MISC\]<\/h2>/)
+  assert.match(textContent(articleToMessage(body)), /^- 第二项修复 已完成$/m)
+})
+
 test('production screenshot waits for images before capture and sends one composed card', async (t) => {
   const steps = []
   let capturedHtml

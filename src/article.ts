@@ -142,8 +142,11 @@ export function prepareArticle(input: string, articleUrl: string): Article {
     .replace(/<div\b[^>]*class=["'][^"']*bb_h1[^"']*["'][^>]*>([\s\S]*?)<\/div>/gi, (_, text: string) => `\n# ${text.trim()}\n`)
     .replace(/<div\b[^>]*class=["'][^"']*bb_h2[^"']*["'][^>]*>([\s\S]*?)<\/div>/gi, (_, text: string) => `\n## ${text.trim()}\n`)
     .replace(/<div\b[^>]*class=["'][^"']*bb_h[345][^"']*["'][^>]*>([\s\S]*?)<\/div>/gi, (_, text: string) => `\n### ${text.trim()}\n`)
-    .replace(/<li\b[^>]*>\s*/gi, '\n- ')
-    .replace(/<\/li>/gi, '\n')
+    // Steam RSS wraps list text in paragraphs. Keep those tags from creating
+    // a blank line between the Markdown list marker and its content.
+    .replace(/<li\b[^>]*>\s*(?:<p\b[^>]*>\s*)?/gi, '\n- ')
+    .replace(/\s*(?:<\/p>\s*)?<\/li>\s*(?=\n- )/gi, '')
+    .replace(/(?:<\/p>\s*)?<\/li>/gi, '\n')
     .replace(/<\/?(?:ul|ol)\b[^>]*>/gi, '\n')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/?p\b[^>]*>/gi, '\n\n')

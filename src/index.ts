@@ -1,9 +1,9 @@
 import { Context, h, Schema, Universal } from 'koishi'
-import MarkdownIt from 'markdown-it'
 import { XMLParser } from 'fast-xml-parser'
 import { createHash } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
+import { articleToMessage, decodeHtmlEntities, prepareArticle, renderArticleMarkdown, restoreArticleImages } from './article'
 
 export const name = 'cs2-update-log'
 
@@ -21,6 +21,7 @@ const RSS_CACHE_BUCKET_MS = 30 * 1000
 const RSS_REQUEST_TIMEOUT_MS = 8 * 1000
 const RUNTIME_CACHE_CLEAR_INTERVAL_MS = 5 * 60 * 1000
 const TRANSLATE_TIMEOUT_MS = 90 * 1000
+const ARTICLE_IMAGE_TIMEOUT_MS = 12 * 1000
 const ASSET_DIR = path.resolve(__dirname, '..', 'assets')
 const BRAND_LOGO_PATH = path.join(ASSET_DIR, 'brand-logo.png')
 const GITHUB_QRCODE_PATH = path.join(ASSET_DIR, 'github-qrcode.png')
@@ -140,7 +141,7 @@ export const Config: Schema<Config> = Schema.object({
   brandName: Schema.string().default('CS2 update').description('图片顶部品牌名。'),
   siteName: Schema.string().default('Github仓库').description('图片底部站点名。'),
   author: Schema.string().default('BestBcz').description('图片底部显示的作者名。'),
-  picture: Schema.boolean().default(true).description('是否以 Puppeteer 截图长图形式推送。关闭后推送纯文本。'),
+  picture: Schema.boolean().default(true).description('是否以 Puppeteer 截图长图形式推送。关闭后推送文字与原文图片。'),
   appendLink: Schema.boolean().default(true).description('图片或文本后是否附带 Steam 原文链接。'),
   trans: Schema.boolean().default(false).description('是否启用 AI 翻译。关闭时推送 Steam 返回的原文。'),
   translateApiKey: Schema.string().role('secret').description('AI 翻译 API Key。启用 trans 时必填。'),
@@ -150,12 +151,6 @@ export const Config: Schema<Config> = Schema.object({
   translateBackupApiEndpoint: Schema.string().default('').description('备用 OpenAI-compatible Chat Completions 接口地址。主接口失败后自动调用。'),
   translateBackupModel: Schema.string().default('').description('备用 AI 翻译模型名。'),
   translatePrompt: Schema.string().role('textarea').default('你是一个专业的游戏公告翻译助手。请将 CS2 Steam 官方公告翻译为简体中文，保留 Markdown 结构、更新分区、列表、粗体、行内代码和代码块，不要添加原文没有的解释。').description('AI 翻译系统提示词。'),
-})
-
-const markdown = new MarkdownIt({
-  html: false,
-  linkify: true,
-  breaks: true,
 })
 
 const rssParser = new XMLParser({
@@ -168,7 +163,6 @@ const rssParser = new XMLParser({
 const updateTitlePattern = /\b(?:Counter-Strike 2 Update|Release Notes)\b/i
 const updateSectionPattern = /^\s*\[\s*(MAPS|GAMEPLAY|MISC|AUDIO|ITEMS|WORKSHOP|PREMIER|GRAPHICS|ANIMATION|UI|SOUND|INPUT|NETWORKING|MATCHMAKING|ARMORY|ENGINE|MAP SCRIPTING)\s*\]\s*$/gim
 const updateSectionInlinePattern = /\[\s*(?:MAPS|GAMEPLAY|MISC|AUDIO|ITEMS|WORKSHOP|PREMIER|GRAPHICS|ANIMATION|UI|SOUND|INPUT|NETWORKING|MATCHMAKING|ARMORY|ENGINE|MAP SCRIPTING)\s*\]/i
-const sectionHeadingPattern = /^\s*\[\s*([A-Z][A-Z0-9 &'/-]{1,48})\s*\]\s*$/gim
 
 export function apply(ctx: Context, config: Config) {
   const logger = ctx.logger(loggerName)
@@ -394,10 +388,10 @@ export function apply(ctx: Context, config: Config) {
 
   async function buildNewsContent(news: ClassifiedNews) {
     const link = getNewsLink(news.item)
-    const baseMarkdown = steamContentToMarkdown(news.item.content)
-    const translated = await maybeTranslate(news.item.title, baseMarkdown)
+    const article = prepareArticle(news.item.content, link)
+    const translated = await maybeTranslate(news.item.title, article.markdown)
     const displayTitle = translated.title || news.item.title
-    const displayMarkdown = translated.markdown || baseMarkdown
+    const displayMarkdown = restoreArticleImages(translated.markdown || article.markdown, article)
 
     return config.picture
       ? await renderOrFallbackText(news, displayTitle, displayMarkdown, link)
@@ -488,7 +482,7 @@ export function apply(ctx: Context, config: Config) {
   async function renderOrFallbackText(news: ClassifiedNews, title: string, bodyMarkdown: string, link: string) {
     const puppeteer = (ctx as Context & { puppeteer?: PuppeteerService }).puppeteer
     if (!puppeteer?.page) {
-      logger.warn('已开启 picture，但未检测到 puppeteer 服务，将降级为纯文本推送。')
+      logger.warn('已开启 picture，但未检测到 puppeteer 服务，将降级为图文消息推送。')
       return buildTextMessage(news, title, bodyMarkdown, link)
     }
 
@@ -505,7 +499,7 @@ export function apply(ctx: Context, config: Config) {
       const image = h.image(png, 'image/png')
       return config.appendLink ? [image, '\n', link] : image
     } catch (error) {
-      logger.error('生成公告长图失败，将降级为纯文本推送：%s', formatError(error))
+      logger.error('生成公告长图失败，将降级为图文消息推送：%s', formatError(error))
       return buildTextMessage(news, title, bodyMarkdown, link)
     }
   }
@@ -525,8 +519,43 @@ export function apply(ctx: Context, config: Config) {
       }
 
       await page.setContent(html, {
-        waitUntil: 'load',
+        waitUntil: 'domcontentloaded',
+        timeout: ARTICLE_IMAGE_TIMEOUT_MS + 5000,
       })
+
+      const failedImages = await page.evaluate(async (timeout: number) => {
+        const failed: string[] = []
+        await Promise.all(Array.from(document.images).map((image) => new Promise<void>((resolve) => {
+          const source = image.currentSrc || image.src
+          const finish = () => {
+            clearTimeout(timer)
+            image.removeEventListener('load', finish)
+            image.removeEventListener('error', finish)
+            const media = image.closest<HTMLElement>('.article-media')
+            if (!image.complete || !image.naturalWidth) {
+              if (media) {
+                failed.push(source)
+                media.classList.add('is-unavailable')
+                media.querySelector('.media-unavailable')?.removeAttribute('hidden')
+                image.removeAttribute('src')
+              }
+            } else if (media && (image.naturalHeight > image.naturalWidth * 1.2 || image.naturalWidth < 400)) {
+              media.classList.add('is-compact')
+              media.style.setProperty('--media-width', `${Math.min(image.naturalWidth, 480, 960 * image.naturalWidth / image.naturalHeight)}px`)
+            }
+            resolve()
+          }
+          const timer = setTimeout(finish, timeout)
+          if (image.complete) finish()
+          else {
+            image.addEventListener('load', finish, { once: true })
+            image.addEventListener('error', finish, { once: true })
+          }
+        })))
+        await document.fonts?.ready
+        return failed
+      }, ARTICLE_IMAGE_TIMEOUT_MS)
+      if (failedImages.length) logger.warn('公告中有 %d 张配图加载失败，已在卡片中显示原文提示。', failedImages.length)
 
       const card = await page.$('#card')
       if (!card) throw new Error('card element not found')
@@ -623,6 +652,7 @@ export function apply(ctx: Context, config: Config) {
             '请输出严格 JSON，不要使用 Markdown 代码块。',
             'JSON 结构为 {"title":"翻译后的标题","markdown":"翻译后的正文 Markdown"}。',
             '保留原文的 Markdown 层级、列表、粗体、行内 code 和代码块。',
+            'CS2IMAGE 开头的字符串是原文配图占位符，必须逐字保留且保持顺序和段落位置，不要翻译、删除、复制或添加图片。',
             '',
             `标题：${title}`,
             '',
@@ -802,64 +832,6 @@ function extractNewsGid(value: string) {
   return normalized.match(/\/(?:view|newsentry)\/(\d+)/)?.[1] || ''
 }
 
-function steamContentToMarkdown(input: string): string {
-  let output = decodeHtmlEntities(input || '')
-    .replace(/\r\n?/g, '\n')
-    .replace(/\\([\[\]])/g, '$1')
-
-  output = output
-    .replace(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, '[$2]($1)')
-    .replace(/<div\b[^>]*class=["'][^"']*bb_h1[^"']*["'][^>]*>([\s\S]*?)<\/div>/gi, (_, text) => `\n# ${text.trim()}\n`)
-    .replace(/<div\b[^>]*class=["'][^"']*bb_h2[^"']*["'][^>]*>([\s\S]*?)<\/div>/gi, (_, text) => `\n## ${text.trim()}\n`)
-    .replace(/<div\b[^>]*class=["'][^"']*bb_h3[^"']*["'][^>]*>([\s\S]*?)<\/div>/gi, (_, text) => `\n### ${text.trim()}\n`)
-    .replace(/<div\b[^>]*class=["'][^"']*bb_h[45][^"']*["'][^>]*>([\s\S]*?)<\/div>/gi, (_, text) => `\n### ${text.trim()}\n`)
-    .replace(/<p\b[^>]*class=["'][^"']*bb_paragraph[^"']*["'][^>]*>([\s\S]*?)<\/p>/gi, (_, text) => `\n${text.trim()}\n`)
-    .replace(/<li\b[^>]*>\s*/gi, '\n- ')
-    .replace(/<\/li>/gi, '\n')
-    .replace(/<\/?(?:ul|ol)\b[^>]*>/gi, '\n')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<img\b[^>]*>/gi, '')
-    .replace(/<strong\b[^>]*>([\s\S]*?)<\/strong>/gi, '**$1**')
-    .replace(/<b\b[^>]*>([\s\S]*?)<\/b>/gi, '**$1**')
-    .replace(/<em\b[^>]*>([\s\S]*?)<\/em>/gi, '*$1*')
-    .replace(/<i\b[^>]*>([\s\S]*?)<\/i>/gi, '*$1*')
-    .replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, '`$1`')
-    .replace(/<pre\b[^>]*>([\s\S]*?)<\/pre>/gi, (_, code) => `\n\`\`\`\n${code.trim()}\n\`\`\`\n`)
-    .replace(/<[^>]+>/g, '')
-    .replace(/\[h1\]([\s\S]*?)\[\/h1\]/gi, (_, text) => `\n# ${text.trim()}\n`)
-    .replace(/\[h2\]([\s\S]*?)\[\/h2\]/gi, (_, text) => `\n## ${text.trim()}\n`)
-    .replace(/\[h3\]([\s\S]*?)\[\/h3\]/gi, (_, text) => `\n### ${text.trim()}\n`)
-    .replace(/\[h[45]\]([\s\S]*?)\[\/h[45]\]/gi, (_, text) => `\n### ${text.trim()}\n`)
-    .replace(/\[b\]([\s\S]*?)\[\/b\]/gi, '**$1**')
-    .replace(/\[strong\]([\s\S]*?)\[\/strong\]/gi, '**$1**')
-    .replace(/\[i\]([\s\S]*?)\[\/i\]/gi, '*$1*')
-    .replace(/\[em\]([\s\S]*?)\[\/em\]/gi, '*$1*')
-    .replace(/\[u\]([\s\S]*?)\[\/u\]/gi, '$1')
-    .replace(/\[strike\]([\s\S]*?)\[\/strike\]/gi, '~~$1~~')
-    .replace(/\[code\]([\s\S]*?)\[\/code\]/gi, (_, code) => `\n\`\`\`\n${code.trim()}\n\`\`\`\n`)
-    .replace(/\[quote\]([\s\S]*?)\[\/quote\]/gi, (_, quote) => quote.split('\n').map((line: string) => `> ${line}`).join('\n'))
-    .replace(/\[url=([^\]]+)\]([\s\S]*?)\[\/url\]/gi, '[$2]($1)')
-    .replace(/\[url\]([\s\S]*?)\[\/url\]/gi, '<$1>')
-    .replace(/\[img\]([\s\S]*?)\[\/img\]/gi, '')
-    .replace(/\[previewyoutube=[^\]]+\]([\s\S]*?)\[\/previewyoutube\]/gi, '')
-    .replace(/\[list\]|\[\/list\]|\[olist\]|\[\/olist\]/gi, '\n')
-    .replace(/[ \t]*\[\/p\][ \t]*\[\/\*\]/gi, '\n')
-    .replace(/^\s*\[\*\]\s*(?:\[p\]\s*)?/gim, '- ')
-    .replace(/\[\/\*\]/gi, '\n')
-    .replace(/\[p\]\s*/gi, '')
-    .replace(/[ \t]*\[\/p\]/gi, '\n')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/p>\s*<p>/gi, '\n\n')
-    .replace(/<\/?p>/gi, '\n')
-
-  output = output.replace(sectionHeadingPattern, (_, section) => `\n## [${String(section).trim().toUpperCase()}]\n`)
-  sectionHeadingPattern.lastIndex = 0
-
-  return output
-    .replace(/\n{3,}/g, '\n\n')
-    .trim()
-}
-
 function hashCacheKey(...parts: string[]) {
   const hash = createHash('sha256')
   for (const part of parts) {
@@ -871,25 +843,20 @@ function hashCacheKey(...parts: string[]) {
 
 function buildTextMessage(news: ClassifiedNews, title: string, bodyMarkdown: string, link: string) {
   const categoryName = news.category === 'update' ? 'CS2 官方更新日志' : 'CS2 官方公告'
-  const parts = [
-    `【${categoryName}】`,
-    title,
-    '',
-    truncateText(stripMarkdown(bodyMarkdown), 1800),
-    '',
-    `发布时间：${formatDate(news.item.date)}`,
+  const footer = [`发布时间：${formatDate(news.item.date)}`]
+  if (news.item.author) footer.push(`作者：${news.item.author}`)
+  if (link) footer.push(`原文：${link}`)
+  return [
+    h.text(`【${categoryName}】\n${title}\n\n`),
+    ...articleToMessage(bodyMarkdown),
+    h.text(`\n\n${footer.join('\n')}`),
   ]
-
-  if (news.item.author) parts.push(`作者：${news.item.author}`)
-  if (link) parts.push(`原文：${link}`)
-
-  return parts.join('\n')
 }
 
 function buildCardHtml(news: ClassifiedNews, title: string, bodyMarkdown: string, config: Config, assets: CardAssets): string {
   const categoryName = news.category === 'update' ? 'CS2 官方更新日志' : 'CS2 官方公告'
   const categoryTag = news.category === 'update' ? 'UPDATE LOG' : 'ANNOUNCEMENT'
-  const rendered = markdown.render(bodyMarkdown)
+  const rendered = renderArticleMarkdown(bodyMarkdown)
   const publishedAt = formatDate(news.item.date)
   const author = news.item.author || config.author
 
@@ -917,7 +884,7 @@ body {
 #card {
   width: 732px;
   overflow: hidden;
-  border-radius: 0;
+  border-radius: 24px;
   background:
     radial-gradient(circle at 88% 6%, rgba(58, 118, 255, 0.16), transparent 28%),
     radial-gradient(circle at 88% 92%, rgba(132, 66, 210, 0.16), transparent 30%),
@@ -985,9 +952,10 @@ body {
 .headline {
   margin: 42px 0 28px;
   font-size: 34px;
-  line-height: 1.22;
+  line-height: 1.28;
   font-weight: 900;
-  letter-spacing: 0;
+  letter-spacing: -0.5px;
+  text-wrap: balance;
   color: #f8fbff;
 }
 .type-label {
@@ -1005,8 +973,8 @@ body {
 }
 .content {
   color: #d9e1f2;
-  font-size: 21px;
-  line-height: 1.72;
+  font-size: 20px;
+  line-height: 1.8;
   word-break: break-word;
 }
 .content h1,
@@ -1023,12 +991,67 @@ body {
 }
 .content h2 {
   font-size: 25px;
+  padding-left: 14px;
+  border-left: 3px solid #69adff;
 }
 .content h3 {
   font-size: 22px;
 }
 .content p {
   margin: 0 0 18px;
+}
+.content > :first-child {
+  margin-top: 0;
+}
+.content .media-paragraph {
+  margin: 30px -16px 34px;
+}
+.article-media {
+  display: block;
+  margin: 24px 0;
+  overflow: hidden;
+  border-radius: 14px;
+  border: 1px solid rgba(170, 193, 230, 0.18);
+  background: #0d1626;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.2);
+  line-height: 0;
+}
+.media-paragraph > .article-media {
+  margin: 0;
+}
+.content .article-media.is-compact {
+  width: var(--media-width);
+  max-width: 100%;
+  margin-left: auto;
+  margin-right: auto;
+}
+.article-image {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  max-height: 960px;
+  object-fit: contain;
+}
+.media-caption {
+  display: block;
+  padding: 12px 18px;
+  border-top: 1px solid rgba(170, 193, 230, 0.12);
+  color: #aebdd4;
+  font-size: 14px;
+  line-height: 1.6;
+}
+.media-unavailable {
+  display: block;
+  padding: 34px 20px;
+  color: #aebdd4;
+  font-size: 16px;
+  line-height: 1.6;
+  text-align: center;
+}
+.media-unavailable[hidden],
+.is-unavailable .article-image {
+  display: none;
 }
 .content strong {
   color: #ffffff;
@@ -1205,39 +1228,6 @@ function formatDate(timestamp: number) {
   ].join('')
 }
 
-function stripMarkdown(input: string) {
-  return input
-    .replace(/```[\s\S]*?```/g, (block) => block.replace(/```/g, ''))
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/\*([^*]+)\*/g, '$1')
-    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/^#{1,6}\s+/gm, '')
-    .replace(/^>\s?/gm, '')
-    .trim()
-}
-
-function truncateText(input: string, maxLength: number) {
-  if (input.length <= maxLength) return input
-  return `${input.slice(0, maxLength).trimEnd()}\n...`
-}
-
-function decodeHtmlEntities(input: string) {
-  return input.replace(/&(#x?[0-9a-f]+|[a-z]+);/gi, (entity, code) => {
-    const lower = String(code).toLowerCase()
-    if (lower === 'amp') return '&'
-    if (lower === 'lt') return '<'
-    if (lower === 'gt') return '>'
-    if (lower === 'quot') return '"'
-    if (lower === 'apos') return '\''
-    if (lower === 'nbsp') return ' '
-    if (lower.startsWith('#x')) return String.fromCodePoint(Number.parseInt(lower.slice(2), 16))
-    if (lower.startsWith('#')) return String.fromCodePoint(Number.parseInt(lower.slice(1), 10))
-    return entity
-  })
-}
-
 function escapeHtml(input: string) {
   return String(input)
     .replace(/&/g, '&amp;')
@@ -1361,6 +1351,7 @@ interface PuppeteerPage {
     deviceScaleFactor?: number
   }): Promise<void>
   setContent(html: string, options?: Record<string, unknown>): Promise<void>
+  evaluate<T, A>(callback: (argument: A) => T | Promise<T>, argument: A): Promise<T>
   $(selector: string): Promise<PuppeteerElement | null>
   close(): Promise<void>
 }

@@ -16,7 +16,9 @@
 - 自动分类：
   - 标题包含 `Counter-Strike 2 Update` / `Release Notes`
   - 或正文包含 `[MAPS]`、`[GAMEPLAY]`、`[MISC]`、`[AUDIO]`、`[ITEMS]`、`[WORKSHOP]`、`[PREMIER]` 等更新分区
-- 支持纯文本推送或 Puppeteer 深色长图卡片推送。
+- 支持图文消息推送或 Puppeteer 深色长图卡片推送，自动保留公告正文中的原文图片及顺序。
+- 长图配图按原始比例展示，搭配独立图框、圆角和原文图片说明；截图前等待图片加载，加载失败时保留查看原文的提示。
+- 翻译时保护配图占位，避免图片地址被修改或图片被遗漏。
 - 支持 OpenAI-compatible Chat Completions API 翻译。
 - 优秀的发现速度和推送速度。
 - 缓存系统 ，减少连续推送的开销。
@@ -25,7 +27,8 @@
 ## 配置要点
 
 - `targets` 必须配置目标 QQ 群，其中 `channelId` 一般填写群号。
-- `picture` 开启后需要安装并启用 Puppeteer 服务插件
+- `picture` 开启后需要安装并启用 Puppeteer 服务插件。
+- `picture` 开启时，原文图片直接排入公告长图；关闭或截图失败时，按正文顺序发送文字和原文图片。图片加载最多等待 12 秒，失败不会阻止正文推送。
 - `trans` 开启后需要填写 `translateApiKey`；默认接口是 OpenAI Chat Completions 格式，可按你的服务商修改 `translateApiEndpoint` 和 `translateModel`。AI 翻译请求超时时间为 90 秒。
 - `stateFile` 所在目录必须可写；发送记录无法保存时会取消本次推送，恢复可写后再尝试。旧版只含 `gids` 的 state 文件可直接沿用，请勿为升级删除该文件。
 - OneBot 等适配器可能在消息实际送达后仍返回错误（例如 `code=1200`），因此一旦调用发送接口，无论报错或未返回消息 ID，都不会自动重试该新闻。若确认漏发，可在目标群使用 `cs2log.test` 手动推送最近 2 条新闻。机器人离线、尚未调用发送接口时仍会等待上线再推送。

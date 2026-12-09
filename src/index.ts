@@ -141,7 +141,7 @@ export const Config: Schema<Config> = Schema.object({
   brandName: Schema.string().default('CS2 update').description('图片顶部品牌名。'),
   siteName: Schema.string().default('Github仓库').description('图片底部站点名。'),
   author: Schema.string().default('BestBcz').description('图片底部显示的作者名。'),
-  picture: Schema.boolean().default(true).description('是否以 Puppeteer 截图长图形式推送。关闭后推送文字与原文图片。'),
+  picture: Schema.boolean().default(true).description('使用 koishi-plugin-puppeteer 生成长图。关闭后推送文字与原文图片。'),
   appendLink: Schema.boolean().default(true).description('图片或文本后是否附带 Steam 原文链接。'),
   trans: Schema.boolean().default(false).description('是否启用 AI 翻译。关闭时推送 Steam 返回的原文。'),
   translateApiKey: Schema.string().role('secret').description('AI 翻译 API Key。启用 trans 时必填。'),
@@ -482,7 +482,7 @@ export function apply(ctx: Context, config: Config) {
   async function renderOrFallbackText(news: ClassifiedNews, title: string, bodyMarkdown: string, link: string) {
     const puppeteer = (ctx as Context & { puppeteer?: PuppeteerService }).puppeteer
     if (!puppeteer?.page) {
-      logger.warn('已开启 picture，但未检测到 puppeteer 服务，将降级为图文消息推送。')
+      logger.warn('已开启 picture，但未检测到 puppeteer 服务，当前使用图文消息推送。请安装并启用 koishi-plugin-puppeteer 以生成长图。')
       return buildTextMessage(news, title, bodyMarkdown, link)
     }
 

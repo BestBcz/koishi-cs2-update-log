@@ -27,7 +27,7 @@
 ## 配置要点
 
 - `targets` 必须配置目标 QQ 群，其中 `channelId` 一般填写群号。
-- `picture` 开启后需要安装并启用 Puppeteer 服务插件。
+- `picture` 开启后，请在 Koishi 中安装并启用 [`koishi-plugin-puppeteer`](https://www.npmjs.com/package/koishi-plugin-puppeteer/v/3.9.0)（`^3.9.0`），并确保运行环境有 Chrome 或 Chromium。使用旧版 `@koishijs/plugin-puppeteer` 的用户可停用旧插件并启用新版。公告长图直接使用 `puppeteer` 浏览器服务，`koishi-plugin-screenshot` 的网页截图命令可按需另装。
 - `picture` 开启时，原文图片直接排入公告长图；关闭或截图失败时，按正文顺序发送文字和原文图片。图片加载最多等待 12 秒，失败不会阻止正文推送。
 - `trans` 开启后需要填写 `translateApiKey`；默认接口是 OpenAI Chat Completions 格式，可按你的服务商修改 `translateApiEndpoint` 和 `translateModel`。AI 翻译请求超时时间为 90 秒。
 - `stateFile` 所在目录必须可写；发送记录无法保存时会取消本次推送，恢复可写后再尝试。旧版只含 `gids` 的 state 文件可直接沿用，请勿为升级删除该文件。

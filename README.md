@@ -42,4 +42,7 @@
 ## 示例
 <img width="673" height="981" alt="367edde18a4814d125054ada25783c1c" src="https://github.com/user-attachments/assets/fa30d1f8-0783-4bab-93ef-fd06bcab9132" />
 
+<img width="1464" height="3530" alt="e1553dcf3a93c114dbc7d7a85c54a242" src="https://github.com/user-attachments/assets/066eb488-7c1f-4dc3-8b88-b4e311dff7b0" />
+
+
 

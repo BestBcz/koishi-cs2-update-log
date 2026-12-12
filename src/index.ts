@@ -1,8 +1,9 @@
-import { Context, h, Schema, Universal } from 'koishi'
+import { type Bot, Context, h, Schema, type Session, Universal } from 'koishi'
 import { XMLParser } from 'fast-xml-parser'
 import { createHash } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
+import { createAi, type ApiFormat } from './ai'
 import { articleToMessage, decodeHtmlEntities, prepareArticle, renderArticleMarkdown, restoreArticleImages } from './article'
 
 export const name = 'cs2-update-log'
@@ -20,7 +21,7 @@ const RSS_LIST_CACHE_TTL_MS = 3 * 1000
 const RSS_CACHE_BUCKET_MS = 30 * 1000
 const RSS_REQUEST_TIMEOUT_MS = 8 * 1000
 const RUNTIME_CACHE_CLEAR_INTERVAL_MS = 5 * 60 * 1000
-const TRANSLATE_TIMEOUT_MS = 90 * 1000
+const PENDING_LIMIT = 100
 const ARTICLE_IMAGE_TIMEOUT_MS = 12 * 1000
 const ASSET_DIR = path.resolve(__dirname, '..', 'assets')
 const BRAND_LOGO_PATH = path.join(ASSET_DIR, 'brand-logo.png')
@@ -28,7 +29,8 @@ const GITHUB_QRCODE_PATH = path.join(ASSET_DIR, 'github-qrcode.png')
 
 const loggerName = 'cs2-update-log'
 
-type NewsCategory = 'update' | 'announcement'
+const categoryLabels = { update: 'CS2 官方更新日志', announcement: 'CS2 官方公告', summary: 'AI 新闻摘要' }
+type NewsCategory = keyof typeof categoryLabels
 
 interface SteamNewsItem {
   gid: string
@@ -64,37 +66,31 @@ interface ClassifiedNews {
   category: NewsCategory
 }
 
+interface PendingDelivery {
+  item: SteamNewsItem
+  targets: string[]
+}
+
 interface StateFile {
   initialized?: boolean
   gids?: string[]
   attemptedTargets?: Record<string, string[]>
+  pendingDeliveries?: Record<string, PendingDelivery>
   updatedAt?: string
 }
 
 interface TargetConfig {
+  enabled?: boolean
   platform: string
   selfId?: string
   channelId: string
   guildId?: string
 }
 
-interface TranslateResult {
-  title: string
-  markdown: string
-}
-
-interface TranslateProvider {
-  name: string
-  apiKey: string
-  endpoint: string
-  model: string
-}
-
 interface RuntimeCache {
   rssFetchedAt: number
   rssItems: SteamNewsItem[]
   newsByGid: Map<string, SteamNewsItem>
-  translations: Map<string, TranslateResult>
   cardImages: Map<string, Buffer>
   assetDataUris: Map<string, string>
 }
@@ -124,7 +120,21 @@ export interface Config {
   translateBackupApiEndpoint: string
   translateBackupModel: string
   translatePrompt: string
+  translateApiFormat?: ApiFormat
+  translateBackupApiFormat?: ApiFormat
+  translateTimeout?: number
+  summaryTimeout?: number
+  aiMaxTokens?: number
+  enableAiSummary?: boolean
+  enableWaitingHint?: boolean
+  enableQuote?: boolean
+  allowPartialPush?: boolean
 }
+
+const apiFormat = () => Schema.union([
+  Schema.const('openai').description('OpenAI Chat Completions'),
+  Schema.const('anthropic').description('Anthropic Messages'),
+]).default('openai')
 
 export const Config: Schema<Config> = Schema.object({
   interval: Schema.number().min(5).step(1).default(30).description('轮询间隔，单位：秒。'),
@@ -133,23 +143,33 @@ export const Config: Schema<Config> = Schema.object({
   stateFile: Schema.string().default('.koishi-cs2-update-log.json').description('本地 gid 判重文件路径。相对路径会基于 Koishi 启动目录解析。'),
   pushOnFirstRun: Schema.boolean().default(false).description('首次启动时是否推送历史内容。默认关闭，避免刷屏。'),
   targets: Schema.array(Schema.object({
+    enabled: Schema.boolean().default(true).description('启用此推送目标。'),
     platform: Schema.string().default('onebot').description('目标平台，例如 onebot。'),
     selfId: Schema.string().description('机器人账号 ID。留空时使用该平台第一个可用机器人。'),
     channelId: Schema.string().required().description('目标频道或 QQ 群号。'),
     guildId: Schema.string().description('可选群组 ID。标准 bot.sendMessage 只使用 channelId，此字段用于记录配置语义。'),
-  })).default([]).description('推送目标列表。'),
+  })).role('table').default([]).description('推送目标列表。'),
+  allowPartialPush: Schema.boolean().default(true).description('在线目标先推送，离线目标上线后补发。关闭时等待所有启用的机器人在线。'),
+  enableQuote: Schema.boolean().default(true).description('命令回复引用触发消息，自动推送不受影响。'),
+  enableWaitingHint: Schema.boolean().default(true).description('命令处理期间显示等待提示，结束时尝试撤回。'),
   brandName: Schema.string().default('CS2 update').description('图片顶部品牌名。'),
   siteName: Schema.string().default('Github仓库').description('图片底部站点名。'),
   author: Schema.string().default('BestBcz').description('图片底部显示的作者名。'),
   picture: Schema.boolean().default(true).description('使用 koishi-plugin-puppeteer 生成长图。关闭后推送文字与原文图片。'),
   appendLink: Schema.boolean().default(true).description('图片或文本后是否附带 Steam 原文链接。'),
   trans: Schema.boolean().default(false).description('是否启用 AI 翻译。关闭时推送 Steam 返回的原文。'),
-  translateApiKey: Schema.string().role('secret').description('AI 翻译 API Key。启用 trans 时必填。'),
-  translateApiEndpoint: Schema.string().default('https://api.openai.com/v1/chat/completions').description('OpenAI-compatible Chat Completions 接口地址。'),
+  enableAiSummary: Schema.boolean().default(false).description('启用 cs2log.ai，按需总结最近最多 5 条新闻，使用下方 AI 接口。'),
+  translateApiFormat: apiFormat().description('主接口协议。'),
+  translateApiKey: Schema.string().role('secret').description('主接口 API Key，翻译和摘要共用。'),
+  translateApiEndpoint: Schema.string().default('https://api.openai.com/v1/chat/completions').description('主接口根地址、/v1 地址或完整端点。切换协议时请同步设置地址和模型。'),
   translateModel: Schema.string().default('gpt-4o-mini').description('AI 翻译模型名。'),
-  translateBackupApiKey: Schema.string().role('secret').default('').description('备用 AI 翻译 API Key。与备用接口地址、模型同时填写后启用。'),
-  translateBackupApiEndpoint: Schema.string().default('').description('备用 OpenAI-compatible Chat Completions 接口地址。主接口失败后自动调用。'),
+  translateBackupApiFormat: apiFormat().description('备用接口协议。'),
+  translateBackupApiKey: Schema.string().role('secret').default('').description('备用 API Key。与备用地址、模型同时填写后启用。'),
+  translateBackupApiEndpoint: Schema.string().default('').description('备用接口根地址、/v1 地址或完整端点。主接口失败后自动调用。'),
   translateBackupModel: Schema.string().default('').description('备用 AI 翻译模型名。'),
+  translateTimeout: Schema.number().min(1).max(600).step(1).default(90).description('翻译单次请求超时秒数。'),
+  summaryTimeout: Schema.number().min(1).max(600).step(1).default(90).description('摘要单次请求超时秒数。'),
+  aiMaxTokens: Schema.number().min(1).max(131072).step(1).default(8192).description('AI 请求的输出 token 上限，按模型能力设置。'),
   translatePrompt: Schema.string().role('textarea').default('你是一个专业的游戏公告翻译助手。请将 CS2 Steam 官方公告翻译为简体中文，保留 Markdown 结构、更新分区、列表、粗体、行内代码和代码块，不要添加原文没有的解释。').description('AI 翻译系统提示词。'),
 })
 
@@ -169,25 +189,26 @@ export function apply(ctx: Context, config: Config) {
   const statePath = resolveStatePath(ctx, config.stateFile)
   const knownGids = new Set<string>()
   const attemptedTargets = new Map<string, Set<string>>()
+  const pendingDeliveries = new Map<string, PendingDelivery>()
+  const ai = createAi(ctx, config)
   const cache: RuntimeCache = {
     rssFetchedAt: 0,
     rssItems: [],
     newsByGid: new Map(),
-    translations: new Map(),
     cardImages: new Map(),
     assetDataUris: new Map(),
   }
   let stateInitialized = false
+  let stateNeedsRetry = false
   let polling = false
   let appReady = false
   let stateLoadPromise: Promise<void> | undefined
-  let initialPollStarted = false
 
   function clearRuntimeCache(reason: string) {
     cache.rssFetchedAt = 0
     cache.rssItems = []
     cache.newsByGid.clear()
-    cache.translations.clear()
+    ai.clearCache()
     cache.cardImages.clear()
     cache.assetDataUris.clear()
     logger.info('已清理运行时缓存：%s', reason)
@@ -203,6 +224,11 @@ export function apply(ctx: Context, config: Config) {
       for (const [gid, targets] of Object.entries(parsed.attemptedTargets || {})) {
         if (Array.isArray(targets)) {
           attemptedTargets.set(gid, new Set(targets.filter((target) => typeof target === 'string')))
+        }
+      }
+      for (const [gid, entry] of Object.entries(parsed.pendingDeliveries || {})) {
+        if (entry?.item?.gid === gid && Array.isArray(entry.targets) && !knownGids.has(gid)) {
+          pendingDeliveries.set(gid, entry)
         }
       }
       stateInitialized = !!parsed.initialized
@@ -235,6 +261,7 @@ export function apply(ctx: Context, config: Config) {
         initialized: true,
         gids,
         attemptedTargets: pendingAttempts,
+        pendingDeliveries: Object.fromEntries(pendingDeliveries),
         updatedAt: new Date().toISOString(),
       }, null, 2)}\n`, 'utf8')
       await fs.rename(tempPath, statePath)
@@ -245,8 +272,10 @@ export function apply(ctx: Context, config: Config) {
         if (knownGids.has(gid)) attemptedTargets.delete(gid)
       }
       stateInitialized = true
+      stateNeedsRetry = false
       return true
     } catch (error) {
+      stateNeedsRetry = true
       logger.error('写入 state 文件失败：%s', formatError(error))
       return false
     }
@@ -342,147 +371,159 @@ export function apply(ctx: Context, config: Config) {
     }
   }
 
-  async function pollAndPush(source: 'startup' | 'timer' | 'manual' | 'online'): Promise<number> {
-    if (polling) {
-      logger.debug('已有轮询任务正在执行，跳过本次 %s。', source)
-      return 0
+  function enabledTargets() {
+    return config.targets.filter(target => target.enabled !== false)
+  }
+
+  function targetKey(target: TargetConfig) {
+    return JSON.stringify([target.platform, target.selfId || '', target.channelId])
+  }
+
+  function resolveDeliveries(keys: string[], targets: Map<string, TargetConfig>, attempted: Set<string>) {
+    const offline: string[] = []
+    const online = new Map<string, { bot: Bot, channelId: string }>()
+    for (const key of keys) {
+      const target = targets.get(key)!
+      const bot = findTargetBot(ctx, target)
+      if (!bot) {
+        offline.push(key)
+        continue
+      }
+      const identity = JSON.stringify([bot.platform, bot.selfId, target.channelId])
+      if (!attempted.has(identity)) online.set(identity, { bot, channelId: target.channelId })
     }
+    return { online, offline }
+  }
 
+  async function pollAndPush(source: 'startup' | 'timer' | 'manual' | 'online') {
+    if (!appReady) return '插件尚未准备好。'
+    if (polling) return '已有 CS2 新闻检查任务正在执行，请稍后再试。'
     polling = true
+    const notices = new Set<string>()
+    const report = { confirmed: 0, uncertain: 0, waiting: 0 }
     try {
-      const items = await fetchNews()
-      if (!items.length) return 0
-
-      const firstRun = !stateInitialized && knownGids.size === 0 && attemptedTargets.size === 0
-      if (firstRun && !config.pushOnFirstRun) {
-        for (const item of items) knownGids.add(item.gid)
-        if (await saveState(items)) {
-          logger.info('首次启动已记录 %d 条历史新闻，不推送。', items.length)
+      await (stateLoadPromise ||= loadState())
+      const targets = new Map(enabledTargets().map(target => [targetKey(target), target]))
+      // A disabled or removed subscription must not acquire a backlog on re-enable.
+      let changed = stateNeedsRetry
+      for (const [gid, entry] of pendingDeliveries) {
+        const remaining = entry.targets.filter(key => targets.has(key))
+        if (remaining.length !== entry.targets.length || !remaining.length) changed = true
+        entry.targets = remaining
+        if (!remaining.length) {
+          pendingDeliveries.delete(gid)
+          knownGids.add(gid)
         }
-        return 0
+      }
+      if (changed && !await saveState([])) return '保存发送记录失败，请检查插件日志。'
+      if (!targets.size) return '没有启用的推送目标。'
+      if (config.allowPartialPush === false && [...targets.values()].some(target => !findTargetBot(ctx, target))) {
+        return '目标机器人尚未全部在线，暂未执行推送。'
       }
 
-      const freshItems = items
-        .filter((item) => !knownGids.has(item.gid))
-        .reverse()
-
-      let pushed = 0
-      for (const item of freshItems) {
-        if (knownGids.has(item.gid)) continue
-        const classified = classifyNews(item)
-        const { processed, delivered } = await pushNews(classified, items)
-        if (!processed) continue
-        knownGids.add(item.gid)
-        if (delivered) pushed += 1
+      const items = await fetchNews()
+      if (!items.length) notices.add('拉取 CS2 新闻失败，请检查插件日志。')
+      const firstRun = !stateInitialized && !knownGids.size && !attemptedTargets.size && !pendingDeliveries.size
+      if (items.length && firstRun && !config.pushOnFirstRun) {
+        for (const item of items) knownGids.add(item.gid)
+        return await saveState(items)
+          ? '首次启动已记录历史新闻，未推送。'
+          : '首次启动保存历史新闻失败，请检查插件日志。'
       }
 
-      await saveState(items)
-      return pushed
+      // Snapshot recipients once. A newly configured group should not receive another
+      // group's old queue, even when a news item is no longer present in the RSS feed.
+      for (const item of items.slice().reverse()) {
+        if (knownGids.has(item.gid) || pendingDeliveries.has(item.gid)) continue
+        pendingDeliveries.set(item.gid, { item, targets: [...targets.keys()] })
+        changed = true
+      }
+      while (pendingDeliveries.size > PENDING_LIMIT) {
+        const oldest = pendingDeliveries.keys().next().value!
+        pendingDeliveries.delete(oldest)
+        knownGids.add(oldest)
+        logger.warn('离线补发队列已满，跳过最早的公告 gid=%s', oldest)
+      }
+
+      for (const [gid, entry] of pendingDeliveries) {
+        const attempted = attemptedTargets.get(gid) || new Set<string>()
+        let deliveries = resolveDeliveries(entry.targets, targets, attempted)
+        let content: h.Fragment | undefined
+        if (deliveries.online.size) {
+          content = await buildNewsContent(classifyNews(entry.item), notices)
+          // Translation or rendering can take long enough for bots to go offline.
+          deliveries = resolveDeliveries(entry.targets, targets, attempted)
+        }
+        const { online, offline } = deliveries
+        if (offline.length && config.allowPartialPush === false) {
+          report.waiting += entry.targets.length
+          continue
+        }
+        report.waiting += offline.length
+        const previous = entry.targets
+        entry.targets = offline
+        if (offline.length !== previous.length) changed = true
+
+        if (online.size && content) {
+          // OneBot may deliver a message and still reject (e.g. code=1200).
+          // Commit the attempts AND the remaining subscriptions before any send.
+          for (const key of online.keys()) attempted.add(key)
+          attemptedTargets.set(gid, attempted)
+          if (!await saveState(items)) {
+            entry.targets = previous
+            for (const key of online.keys()) attempted.delete(key)
+            if (!attempted.size) attemptedTargets.delete(gid)
+            throw new Error(`无法保存发送记录，已取消推送：gid=${gid}`)
+          }
+          await Promise.all([...online.values()].map(async ({ bot, channelId }) => {
+            try {
+              const ids = await bot.sendMessage(channelId, content)
+              if (ids?.length) {
+                report.confirmed++
+                return
+              }
+              logger.warn('channelId=%s 未返回消息 ID，gid=%s 不自动重试。', channelId, gid)
+            } catch (error) {
+              logger.error('channelId=%s 发送结果未知，gid=%s 不自动重试：%s', channelId, gid, formatError(error))
+            }
+            report.uncertain++
+          }))
+        }
+        if (!entry.targets.length) {
+          pendingDeliveries.delete(gid)
+          knownGids.add(gid)
+          changed = true
+        }
+      }
+      if (changed && !await saveState(items)) notices.add('保存状态失败，请检查插件日志。')
     } catch (error) {
-      logger.error('检查并推送 CS2 新闻失败：%s', formatError(error))
-      return 0
+      logger.error('%s 检查并推送 CS2 新闻失败：%s', source, formatError(error))
+      notices.add('检查或推送失败，请检查插件日志。')
     } finally {
       polling = false
     }
+    const { confirmed, uncertain, waiting } = report
+    if (confirmed || uncertain || waiting) {
+      notices.add(`已确认发送 ${confirmed} 次，结果未知 ${uncertain} 次，等待上线 ${waiting} 次。`)
+    }
+    return [...notices].join('\n') || '没有发现新的 CS2 官方新闻。'
   }
 
-  async function buildNewsContent(news: ClassifiedNews) {
+  async function buildNewsContent(news: ClassifiedNews, notices: Set<string>) {
     const link = getNewsLink(news.item)
     const article = prepareArticle(news.item.content, link)
-    const translated = await maybeTranslate(news.item.title, article.markdown)
-    const displayTitle = translated.title || news.item.title
-    const displayMarkdown = restoreArticleImages(translated.markdown || article.markdown, article)
-
-    return config.picture
-      ? await renderOrFallbackText(news, displayTitle, displayMarkdown, link)
-      : buildTextMessage(news, displayTitle, displayMarkdown, link)
+    const translated = await ai.translate(news.item.title, article.markdown)
+    if (translated.notice) notices.add(translated.notice)
+    const body = restoreArticleImages(translated.markdown, article)
+    return renderOrFallbackText(news, translated.title, body, config.appendLink ? link : '', notices)
   }
 
-  async function pushNews(news: ClassifiedNews, recentItems: SteamNewsItem[]) {
-    if (!config.targets.length) {
-      logger.warn('未配置推送目标，已跳过：%s', news.item.title)
-      return { processed: false, delivered: false }
-    }
-
-    const deliveries = config.targets.map((target) => ({
-      target,
-      bot: findTargetBot(ctx, target),
-    }))
-    const unavailable = deliveries.filter(({ bot }) => !bot)
-    if (unavailable.length) {
-      for (const { target } of unavailable) {
-        logger.warn('找不到在线推送机器人 platform=%s selfId=%s', target.platform, target.selfId || '*')
-      }
-      return { processed: false, delivered: false }
-    }
-
-    // Use the resolved bot identity so duplicate configurations only send once.
-    const uniqueDeliveries = new Map(deliveries.map(({ target, bot }) => [
-      JSON.stringify([bot!.platform, bot!.selfId, target.channelId]),
-      { target, bot: bot! },
-    ]))
-    const attempted = attemptedTargets.get(news.item.gid) || new Set<string>()
-    const pending = Array.from(uniqueDeliveries).filter(([key]) => !attempted.has(key))
-    if (!pending.length) return { processed: true, delivered: false }
-
-    const content = await buildNewsContent(news)
-    // OneBot may deliver a message and still reject (e.g. code=1200). Persist the
-    // attempt BEFORE calling the adapter: neither a rejection nor a restart is
-    // proof that it is safe to send the same news to the same target again.
-    for (const [key] of pending) attempted.add(key)
-    attemptedTargets.set(news.item.gid, attempted)
-    if (!await saveState(recentItems)) {
-      for (const [key] of pending) attempted.delete(key)
-      if (!attempted.size) attemptedTargets.delete(news.item.gid)
-      throw new Error(`无法保存发送记录，已取消推送以避免重复发送：gid=${news.item.gid}`)
-    }
-
-    const results = await Promise.all(pending.map(async ([, { target, bot }]) => {
-      try {
-        const messageIds = await bot.sendMessage(target.channelId, content)
-        if (!messageIds?.length) {
-          logger.warn('推送到 channelId=%s 未返回消息 ID，发送结果未确认；已记录 gid=%s，不自动重试。', target.channelId, news.item.gid)
-          return false
-        }
-        return true
-      } catch (error) {
-        logger.error('推送到 channelId=%s 时发生错误，消息可能已送达；已记录 gid=%s，不自动重试以避免刷屏：%s', target.channelId, news.item.gid, formatError(error))
-        return false
-      }
-    }))
-    return { processed: true, delivered: results.every(Boolean) }
-  }
-
-  function ensureStateLoaded() {
-    return stateLoadPromise ||= loadState()
-  }
-
-  function allTargetBotsOnline() {
-    return !!config.targets.length && config.targets.every((target) => !!findTargetBot(ctx, target))
-  }
-
-  async function pollWhenTargetsOnline(source: 'startup' | 'timer' | 'manual' | 'online') {
-    if (!appReady) {
-      logger.debug('应用尚未 ready，跳过本次 %s 轮询。', source)
-      return 0
-    }
-    await ensureStateLoaded()
-    if (!allTargetBotsOnline()) {
-      logger.debug('目标机器人尚未全部在线，跳过本次 %s 轮询。', source)
-      return 0
-    }
-
-    if (!initialPollStarted) {
-      initialPollStarted = true
-      return pollAndPush('startup')
-    }
-    return pollAndPush(source)
-  }
-
-  async function renderOrFallbackText(news: ClassifiedNews, title: string, bodyMarkdown: string, link: string) {
+  async function renderOrFallbackText(news: ClassifiedNews, title: string, bodyMarkdown: string, link: string, notices: Set<string>) {
+    if (!config.picture) return buildTextMessage(news, title, bodyMarkdown, link)
     const puppeteer = (ctx as Context & { puppeteer?: PuppeteerService }).puppeteer
     if (!puppeteer?.page) {
-      logger.warn('已开启 picture，但未检测到 puppeteer 服务，当前使用图文消息推送。请安装并启用 koishi-plugin-puppeteer 以生成长图。')
+      logger.warn('未检测到 puppeteer 服务，当前使用图文消息推送。')
+      notices.add('未检测到 Puppeteer，已使用图文消息。')
       return buildTextMessage(news, title, bodyMarkdown, link)
     }
 
@@ -497,9 +538,10 @@ export function apply(ctx: Context, config: Config) {
       }
 
       const image = h.image(png, 'image/png')
-      return config.appendLink ? [image, '\n', link] : image
+      return link ? [image, h.text('\n' + link)] : image
     } catch (error) {
       logger.error('生成公告长图失败，将降级为图文消息推送：%s', formatError(error))
+      notices.add('长图生成失败，已使用图文消息。')
       return buildTextMessage(news, title, bodyMarkdown, link)
     }
   }
@@ -571,119 +613,6 @@ export function apply(ctx: Context, config: Config) {
     }
   }
 
-  async function maybeTranslate(title: string, bodyMarkdown: string): Promise<TranslateResult> {
-    if (!config.trans) return { title, markdown: bodyMarkdown }
-
-    const providers: TranslateProvider[] = []
-    if (config.translateApiKey?.trim()) {
-      providers.push({
-        name: '主',
-        apiKey: config.translateApiKey.trim(),
-        endpoint: config.translateApiEndpoint.trim(),
-        model: config.translateModel.trim(),
-      })
-    } else {
-      logger.warn('已开启 AI 翻译但未填写 translateApiKey，将尝试备用接口。')
-    }
-
-    const backupApiKey = config.translateBackupApiKey?.trim()
-    const backupEndpoint = config.translateBackupApiEndpoint?.trim()
-    const backupModel = config.translateBackupModel?.trim()
-    if (backupApiKey && backupEndpoint && backupModel) {
-      providers.push({
-        name: '备用',
-        apiKey: backupApiKey,
-        endpoint: backupEndpoint,
-        model: backupModel,
-      })
-    } else if (backupApiKey || backupEndpoint || backupModel) {
-      logger.warn('备用 AI 翻译配置不完整，需要同时填写 translateBackupApiKey、translateBackupApiEndpoint 和 translateBackupModel。')
-    }
-
-    if (!providers.length) {
-      logger.warn('没有可用的 AI 翻译接口，将推送原文。')
-      return { title, markdown: bodyMarkdown }
-    }
-
-    const cacheKey = hashCacheKey(
-      'translation',
-      ...providers.flatMap((provider) => [provider.endpoint, provider.model]),
-      config.translatePrompt,
-      title,
-      bodyMarkdown,
-    )
-    const cached = cache.translations.get(cacheKey)
-    if (cached) {
-      logger.debug('使用 AI 翻译缓存：title=%s', title)
-      return cached
-    }
-
-    for (let index = 0; index < providers.length; index++) {
-      const provider = providers[index]
-      try {
-        const translated = await requestTranslation(provider, title, bodyMarkdown)
-        cache.translations.set(cacheKey, translated)
-        if (provider.name === '备用') logger.info('备用 AI 翻译接口调用成功：title=%s', title)
-        return translated
-      } catch (error) {
-        const nextProvider = providers[index + 1]
-        if (nextProvider) {
-          logger.warn('%s AI 翻译接口失败，将尝试%s接口：%s', provider.name, nextProvider.name, formatError(error))
-        } else {
-          logger.error('%s AI 翻译接口失败，将推送原文：%s', provider.name, formatError(error))
-        }
-      }
-    }
-
-    return { title, markdown: bodyMarkdown }
-  }
-
-  async function requestTranslation(provider: TranslateProvider, title: string, bodyMarkdown: string): Promise<TranslateResult> {
-    const response = await ctx.http.post<ChatCompletionResponse>(provider.endpoint, {
-      model: provider.model,
-      messages: [
-        {
-          role: 'system',
-          content: config.translatePrompt,
-        },
-        {
-          role: 'user',
-          content: [
-            '请输出严格 JSON，不要使用 Markdown 代码块。',
-            'JSON 结构为 {"title":"翻译后的标题","markdown":"翻译后的正文 Markdown"}。',
-            '保留原文的 Markdown 层级、列表、粗体、行内 code 和代码块。',
-            'CS2IMAGE 开头的字符串是原文配图占位符，必须逐字保留且保持顺序和段落位置，不要翻译、删除、复制或添加图片。',
-            '',
-            `标题：${title}`,
-            '',
-            '正文 Markdown：',
-            bodyMarkdown,
-          ].join('\n'),
-        },
-      ],
-      temperature: 0.2,
-    }, {
-      headers: {
-        Authorization: `Bearer ${provider.apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      timeout: TRANSLATE_TIMEOUT_MS,
-    })
-
-    const content = response?.choices?.[0]?.message?.content?.trim()
-    if (!content) throw new Error('empty translation response')
-
-    const parsed = parseJsonObject(content) as Partial<TranslateResult>
-    const translatedTitle = typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title : ''
-    const translatedMarkdown = typeof parsed.markdown === 'string' && parsed.markdown.trim() ? parsed.markdown : ''
-    if (!translatedTitle && !translatedMarkdown) throw new Error('translation response has no translated content')
-
-    return {
-      title: translatedTitle || title,
-      markdown: translatedMarkdown || bodyMarkdown,
-    }
-  }
-
   async function loadCardAssets(): Promise<CardAssets> {
     const [brandLogoDataUri, githubQrDataUri] = await Promise.all([
       loadAssetDataUri('brand-logo', BRAND_LOGO_PATH, 'image/png'),
@@ -711,74 +640,110 @@ export function apply(ctx: Context, config: Config) {
     }
   }
 
-  ctx.command('cs2log.check', '查看最近 5 条 CS2 官方公告分类结果')
-    .action(async () => {
-      const items = await fetchNews()
-      if (!items.length) return '没有拉取到 CS2 官方新闻。'
-
-      return items.slice(0, 5)
-        .map((item, index) => {
-          const category = classifyNews(item).category === 'update' ? '官方更新日志' : '官方公告'
-          return [
-            `${index + 1}. [${category}] ${item.title}`,
-            `发布时间：${formatDate(item.date)}`,
-            `gid：${item.gid}`,
-            `链接：${getNewsLink(item)}`,
-          ].join('\n')
-        })
-        .join('\n\n')
-    })
-
-  ctx.command('cs2log.push', '手动检查并推送新的 CS2 官方公告')
-    .action(async () => {
-      if (!allTargetBotsOnline()) return '目标机器人尚未在线，暂未执行推送。'
-      const pushed = await pollWhenTargetsOnline('manual')
-      return pushed ? `已推送 ${pushed} 条新的 CS2 官方新闻。` : '没有发现新的 CS2 官方新闻。'
-    })
-
-  ctx.command('cs2log.test', '测试推送最近 2 条 CS2 官方新闻')
-    .action(async ({ session }) => {
-      if (!session?.bot || !session.channelId) return '测试指令需要在可发送消息的会话中使用。'
-
-      const items = await fetchNews()
-      const testItems = items.slice(0, 2).reverse()
-      if (!testItems.length) return '没有拉取到可测试推送的 CS2 官方新闻。'
-
-      for (const item of testItems) {
-        const content = await buildNewsContent(classifyNews(item))
-        await session.bot.sendMessage(session.channelId, content)
+  function command(name: string, description: string, hint: string, action: (session?: Session) => Promise<h.Fragment>) {
+    ctx.command(name, description).action(async ({ session } = {}) => {
+      const quote = config.enableQuote !== false && session?.messageId ? h.quote(session.messageId) : undefined
+      const reply = (body: h.Fragment) => quote ? [quote, ...h.normalize(body)] : body
+      let hintId: string | undefined
+      if (hint && config.enableWaitingHint !== false && session?.send) {
+        try {
+          hintId = (await session.send(reply(hint)))?.[0]
+        } catch {
+          logger.debug('当前会话无法发送等待提示。')
+        }
       }
-
-      return `已向当前会话触发 ${testItems.length} 条 CS2 官方新闻测试推送。本次测试不会写入 gid 判重 state。`
+      try {
+        return reply(await action(session))
+      } catch (error) {
+        logger.error('%s 执行失败：%s', name, formatError(error))
+        return reply('命令执行失败，请检查插件日志。')
+      } finally {
+        if (hintId && session?.channelId) {
+          try {
+            await session.bot.deleteMessage(session.channelId, hintId)
+          } catch {
+            logger.debug('当前会话无法撤回等待提示。')
+          }
+        }
+      }
     })
+  }
+
+  command('cs2log.check', '查看最近 5 条 CS2 官方公告分类结果', '正在检查 CS2 新闻…', async () => {
+    const items = await fetchNews()
+    if (!items.length) return '未能拉取 CS2 官方新闻，请检查插件日志。'
+    return h.text(items.slice(0, 5).map((item, index) => {
+      const category = classifyNews(item).category === 'update' ? '官方更新日志' : '官方公告'
+      return [
+        `${index + 1}. [${category}] ${item.title}`,
+        `发布时间：${formatDate(item.date)}`,
+        `gid：${item.gid}`,
+        `链接：${getNewsLink(item)}`,
+      ].join('\n')
+    }).join('\n\n'))
+  })
+
+  command('cs2log.push', '手动检查并推送新的 CS2 官方公告', '正在检查推送目标和新公告…',
+    () => pollAndPush('manual'))
+
+  command('cs2log.test', '测试推送最近 2 条 CS2 官方新闻', '正在准备测试消息…', async session => {
+    if (!session?.bot || !session.channelId) return '测试指令需要在可发送消息的会话中使用。'
+    const items = (await fetchNews()).slice(0, 2).reverse()
+    if (!items.length) return '未能拉取可测试的 CS2 官方新闻。'
+    const notices = new Set<string>()
+    for (const item of items) {
+      const content = await buildNewsContent(classifyNews(item), notices)
+      const quote = config.enableQuote !== false && session.messageId ? [h.quote(session.messageId)] : []
+      await session.bot.sendMessage(session.channelId, [...quote, ...h.normalize(content)])
+    }
+    return [`已向当前会话触发 ${items.length} 条测试推送，不影响自动推送记录。`, ...notices].join('\n')
+  })
+
+  command('cs2log.ai', '总结最近最多 5 条 CS2 官方新闻', config.enableAiSummary ? '正在生成 CS2 新闻摘要…' : '', async () => {
+    if (!config.enableAiSummary) return 'AI 摘要未开启，请先启用 enableAiSummary。'
+    const items = (await fetchNews()).slice(0, 5)
+    if (!items.length) return '未能拉取可供总结的 CS2 官方新闻。'
+    const input = items.map(item => {
+      const article = prepareArticle(item.content, getNewsLink(item))
+      let body = article.markdown
+      for (const image of article.images) body = body.replace(image.marker, '')
+      return { title: item.title, date: formatDate(item.date), body }
+    })
+    const summary = await ai.summarize(JSON.stringify(input)).catch((error: Error) => error)
+    if (summary instanceof Error) return `AI 摘要生成失败：${summary.message}。`
+    const notices = new Set<string>()
+    if (summary.notice) notices.add(summary.notice)
+    const news: ClassifiedNews = {
+      category: 'summary',
+      item: { ...items[0], gid: items.map(item => item.gid).join('-'), author: 'AI 生成' },
+    }
+    const title = `近期 ${items.length} 条 ${summary.title}`
+    const body = restoreArticleImages(summary.markdown, { markdown: '', images: [] })
+    const content = await renderOrFallbackText(news, title, body, '', notices)
+    const sources = items.map((item, index) =>
+      `${index + 1}. ${item.title}${config.appendLink ? '\n' + getNewsLink(item) : ''}`)
+    return [...h.normalize(content), h.text(['\n\n来源', ...sources, ...notices].join('\n'))]
+  })
 
   ctx.on('ready', async () => {
     appReady = true
-    try {
-      await pollWhenTargetsOnline('startup')
-    } catch (error) {
-      logger.error('启动 CS2 新闻轮询失败：%s', formatError(error))
-    }
+    await pollAndPush('startup')
   })
 
   ctx.on('bot-status-updated', async (bot) => {
     if (bot.status !== Universal.Status.ONLINE) return
-    const matchesTarget = config.targets.some((target) => {
+    const matchesTarget = enabledTargets().some((target) => {
       if (target.platform && bot.platform !== target.platform) return false
       if (target.selfId && bot.selfId !== target.selfId) return false
       return true
     })
     if (!matchesTarget) return
 
-    try {
-      await pollWhenTargetsOnline('online')
-    } catch (error) {
-      logger.error('机器人上线后检查 CS2 新闻失败：%s', formatError(error))
-    }
+    await pollAndPush('online')
   })
 
   ctx.setInterval(() => {
-    void pollWhenTargetsOnline('timer')
+    void pollAndPush('timer')
   }, Math.max(5, config.interval) * 1000)
 
   ctx.setInterval(() => {
@@ -842,8 +807,8 @@ function hashCacheKey(...parts: string[]) {
 }
 
 function buildTextMessage(news: ClassifiedNews, title: string, bodyMarkdown: string, link: string) {
-  const categoryName = news.category === 'update' ? 'CS2 官方更新日志' : 'CS2 官方公告'
-  const footer = [`发布时间：${formatDate(news.item.date)}`]
+  const categoryName = categoryLabels[news.category]
+  const footer = [`${news.category === 'summary' ? '最近公告时间' : '发布时间'}：${formatDate(news.item.date)}`]
   if (news.item.author) footer.push(`作者：${news.item.author}`)
   if (link) footer.push(`原文：${link}`)
   return [
@@ -854,8 +819,8 @@ function buildTextMessage(news: ClassifiedNews, title: string, bodyMarkdown: str
 }
 
 function buildCardHtml(news: ClassifiedNews, title: string, bodyMarkdown: string, config: Config, assets: CardAssets): string {
-  const categoryName = news.category === 'update' ? 'CS2 官方更新日志' : 'CS2 官方公告'
-  const categoryTag = news.category === 'update' ? 'UPDATE LOG' : 'ANNOUNCEMENT'
+  const categoryName = categoryLabels[news.category]
+  const categoryTag = { update: 'UPDATE LOG', announcement: 'ANNOUNCEMENT', summary: 'AI SUMMARY' }[news.category]
   const rendered = renderArticleMarkdown(bodyMarkdown)
   const publishedAt = formatDate(news.item.date)
   const author = news.item.author || config.author
@@ -1175,7 +1140,7 @@ body {
     </main>
     <footer class="footer">
       <div>
-        <div class="published-label">PUBLISHED AT</div>
+        <div class="published-label">${news.category === 'summary' ? 'LATEST NEWS' : 'PUBLISHED AT'}</div>
         <div class="published-time">${escapeHtml(publishedAt)}</div>
       </div>
       <div class="site-wrap">
@@ -1235,24 +1200,6 @@ function escapeHtml(input: string) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;')
-}
-
-function parseJsonObject(input: string) {
-  const cleaned = input
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim()
-
-  try {
-    return JSON.parse(cleaned)
-  } catch {
-    const start = cleaned.indexOf('{')
-    const end = cleaned.lastIndexOf('}')
-    if (start >= 0 && end > start) {
-      return JSON.parse(cleaned.slice(start, end + 1))
-    }
-    throw new Error('translation response is not valid JSON')
-  }
 }
 
 function isNodeError(error: unknown): error is NodeJS.ErrnoException {
@@ -1358,12 +1305,4 @@ interface PuppeteerPage {
 
 interface PuppeteerElement {
   screenshot(options?: Record<string, unknown>): Promise<Buffer | Uint8Array>
-}
-
-interface ChatCompletionResponse {
-  choices?: Array<{
-    message?: {
-      content?: string
-    }
-  }>
 }

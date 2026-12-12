@@ -37,7 +37,7 @@ async function createHarness(t, options = {}) {
   }
   const ctx = {
     baseDir: dir,
-    bots: [bot],
+    bots: [bot, ...(options.extraBots || [])],
     http: {
       get: async () => options.feed ? options.feed() : feed(),
       post: async (...args) => options.translate(...args),
@@ -83,9 +83,10 @@ async function createHarness(t, options = {}) {
   })
   return {
     calls, logs, bot, timers, statePath,
+    command: (name, session) => commands.get('cs2log.' + name)({ session }),
     start: () => events.get('ready')(),
     poll: () => commands.get('cs2log.push')(),
-    online: () => events.get('bot-status-updated')(bot),
+    online: (changedBot = bot) => events.get('bot-status-updated')(changedBot),
     readState: async () => JSON.parse(await fs.readFile(statePath, 'utf8')),
   }
 }
